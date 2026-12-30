@@ -2,7 +2,8 @@ package emissary.client.response;
 
 import emissary.util.TimeUtil;
 
-import com.google.gson.JsonObject;
+import com.fasterxml.jackson.databind.node.JsonNodeFactory;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 
 /**
  * Formatter for Emissary MobileAgents. Currently,supports json output, but could be expanded to support any number of
@@ -19,22 +20,22 @@ public class AgentsFormatter {
     }
 
     public String json(final Agent agent) {
-        JsonObject json = json();
-        json.addProperty("name", agent.getName());
-        json.addProperty("status", agent.getStatus());
+        ObjectNode json = json();
+        json.put("name", agent.getName());
+        json.put("status", agent.getStatus());
         return json.toString();
     }
 
     public String json(final String name, final String value) {
-        JsonObject json = json();
-        json.addProperty(name, value);
+        ObjectNode json = json();
+        json.put(name, value);
         return json.toString();
     }
 
-    private JsonObject json() {
-        JsonObject json = new JsonObject();
-        json.addProperty("timestamp", timestamp);
-        json.addProperty("host", host);
+    private ObjectNode json() {
+        ObjectNode json = JsonNodeFactory.instance.objectNode();
+        json.put("timestamp", timestamp);
+        json.put("host", host);
         return json;
     }
 
