@@ -6,12 +6,10 @@ import org.slf4j.LoggerFactory;
 
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
-import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Objects;
-import java.util.Queue;
 
 /**
  * Represents a single matching rule from a file-type configuration file (magic file), along with any sub-rules
@@ -257,16 +255,12 @@ public class MagicNumber {
         if (!substitute || desc == null) {
             return desc;
         }
-        Queue<Character> chars = new ArrayDeque<>(desc.length());
-        for (int i = 0; i < desc.length(); i++) {
-            chars.add(desc.charAt(i));
-        }
         StringBuilder sb = new StringBuilder();
 
-        while (!chars.isEmpty()) {
-            Character next = chars.poll();
-            if (!chars.isEmpty() && next == '%') {
-                char subType = chars.poll();
+        for (int i = 0; i < desc.length(); i++) {
+            char next = desc.charAt(i);
+            if (next == '%' && i + 1 < desc.length()) {
+                char subType = desc.charAt(++i);
                 if (dataType == MagicDataType.STRING) {
                     if (subType == 'd' || subType == 'l') {
                         byte[] subData = extractElement(data, offset, dataTypeLength);
@@ -297,8 +291,8 @@ public class MagicNumber {
                     }
                 }
 
-                if (subType == 'l' && !chars.isEmpty() && chars.peek() == 'd') {
-                    chars.poll();
+                if (subType == 'l' && i + 1 < desc.length() && desc.charAt(i + 1) == 'd') {
+                    i++;
                 }
                 continue;
             }
@@ -354,35 +348,29 @@ public class MagicNumber {
      * @return true if the bytes match the rule's criteria
      */
     public boolean test(byte[] data) {
-        byte[] subject = extractElement(data, offset, dataTypeLength);
-        return subject != null && matches(subject);
+        if (data == null || offset < 0 || data.length < offset + dataTypeLength) {
+            return false;
+        }
+        return matches(data);
     }
 
-    private boolean matches(byte[] subject) {
+    private boolean matches(byte[] data) {
         if (substitute) {
             return true;
         }
 
-        applyMask(subject);
-
-        if (dataType == MagicDataType.STRING) {
-            return Arrays.equals(subject, value);
-        }
-
-        if (value == null || subject.length != value.length) {
+        if (value == null || dataTypeLength != value.length) {
             return false;
         }
 
-        log.debug("Unary Operator: {}", unaryOperator);
-        return MatchOperator.forSymbol(unaryOperator).matches(subject, value, dataType.isBigEndian());
-    }
-
-    private void applyMask(byte[] subject) {
-        if (mask != null && mask.length == subject.length) {
-            for (int i = 0; i < subject.length; i++) {
-                subject[i] &= mask[i];
-            }
+        boolean applyMask = mask != null && mask.length == dataTypeLength;
+        if (dataType == MagicDataType.STRING) {
+            return matchesEqual(data, offset, dataTypeLength, value, mask, applyMask);
         }
+
+        log.debug("Unary Operator: {}", unaryOperator);
+        return MatchOperator.forSymbol(unaryOperator).matches(data, offset, dataTypeLength, value, mask, applyMask,
+                dataType.isBigEndian());
     }
 
     /**
@@ -459,11 +447,32 @@ public class MagicNumber {
         return sb.toString();
     }
 
-    /**
-     * Handles the comparison logic (like equals, greater than, less than) used in rules.
-     */
-    private enum MatchOperator {
+    private static boolean matchesEqual(byte[] data, int offset, int length, byte[] value, @Nullable byte[] mask,
+            boolean applyMask) {
+        if (!applyMask) {
+            return Arrays.mismatch(data, offset, offset + length, value, 0, value.length) < 0;
+        }
+        for (int i = 0; i < length; i++) {
+            if ((data[offset + i] & mask[i]) != value[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
 
+    private static boolean matchesAnyBitsSet(byte[] data, int offset, int length, byte[] value,
+            @Nullable byte[] mask, boolean applyMask) {
+        for (int i = 0; i < length; i++) {
+            int subject = data[offset + i] & (applyMask ? mask[i] : 0xFF);
+            if ((subject & value[i]) != 0) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** Maps magic comparison symbols to their matching behavior. */
+    private enum MatchOperator {
         EQUALS, NOT_EQUALS, ANY_BITS_SET, GREATER_THAN, LESS_THAN, GREATER_OR_EQUAL, LESS_OR_EQUAL;
 
         static MatchOperator forSymbol(char symbol) {
@@ -480,52 +489,40 @@ public class MagicNumber {
             };
         }
 
-        boolean matches(byte[] subject, byte[] value, boolean mostSignificantByteFirst) {
+        boolean matches(byte[] data, int offset, int length, byte[] value, @Nullable byte[] mask, boolean applyMask,
+                boolean mostSignificantByteFirst) {
             return switch (this) {
-                case EQUALS -> Arrays.equals(subject, value);
-                case NOT_EQUALS -> !Arrays.equals(subject, value);
-                case ANY_BITS_SET -> {
-                    boolean anyBitsSet = false;
-                    for (int i = 0; i < subject.length; i++) {
-                        if ((subject[i] & value[i]) != 0) {
-                            anyBitsSet = true;
-                            break;
-                        }
-                    }
-                    yield anyBitsSet;
-                }
-                default -> {
-                    int cmp = compare(subject, value, mostSignificantByteFirst);
-                    yield switch (this) {
-                        case GREATER_THAN -> cmp > 0;
-                        case GREATER_OR_EQUAL -> cmp >= 0;
-                        case LESS_THAN -> cmp < 0;
-                        case LESS_OR_EQUAL -> cmp <= 0;
-                        default -> throw new IllegalStateException("No comparison semantics for " + name());
-                    };
-                }
+                case EQUALS -> matchesEqual(data, offset, length, value, mask, applyMask);
+                case NOT_EQUALS -> !matchesEqual(data, offset, length, value, mask, applyMask);
+                case ANY_BITS_SET -> matchesAnyBitsSet(data, offset, length, value, mask, applyMask);
+                case GREATER_THAN -> compare(data, offset, length, value, mask, applyMask, mostSignificantByteFirst) > 0;
+                case LESS_THAN -> compare(data, offset, length, value, mask, applyMask, mostSignificantByteFirst) < 0;
+                case GREATER_OR_EQUAL ->
+                    compare(data, offset, length, value, mask, applyMask, mostSignificantByteFirst) >= 0;
+                case LESS_OR_EQUAL -> compare(data, offset, length, value, mask, applyMask, mostSignificantByteFirst) <= 0;
             };
         }
+    }
 
-        private static int compare(byte[] left, byte[] right, boolean mostSignificantByteFirst) {
-            if (mostSignificantByteFirst) {
-                for (int i = 0; i < left.length; i++) {
-                    int l = left[i] & 0xFF;
-                    int r = right[i] & 0xFF;
-                    if (l != r) {
-                        return Integer.compare(l, r);
-                    }
-                }
-            } else {
-                for (int i = left.length - 1; i >= 0; i--) {
-                    int l = left[i] & 0xFF;
-                    int r = right[i] & 0xFF;
-                    if (l != r) {
-                        return Integer.compare(l, r);
-                    }
+    private static int compare(byte[] data, int offset, int length, byte[] value, @Nullable byte[] mask,
+            boolean applyMask, boolean mostSignificantByteFirst) {
+        if (mostSignificantByteFirst) {
+            for (int i = 0; i < length; i++) {
+                int left = data[offset + i] & (applyMask ? mask[i] & 0xFF : 0xFF);
+                int right = value[i] & 0xFF;
+                if (left != right) {
+                    return Integer.compare(left, right);
                 }
             }
-            return 0;
+        } else {
+            for (int i = length - 1; i >= 0; i--) {
+                int left = data[offset + i] & (applyMask ? mask[i] & 0xFF : 0xFF);
+                int right = value[i] & 0xFF;
+                if (left != right) {
+                    return Integer.compare(left, right);
+                }
+            }
         }
+        return 0;
     }
 }
